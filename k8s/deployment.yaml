@@ -1,0 +1,26 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: notes-app
+  labels:
+    app: notes
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: notes
+  template:
+    metadata:
+      labels:
+        app: notes
+    spec:
+      containers:
+        - name: notes
+          image: notes-app:latest
+          ports:
+            - containerPort: 5000
+          # ПРОБЛЕМЫ для Checkov (намеренно):
+          # - нет securityContext (runAsNonRoot, readOnlyRootFilesystem)
+          # - нет лимитов ресурсов (limits/requests)
+          # - используется тег latest
+          # В secure-версии всё это добавлено.

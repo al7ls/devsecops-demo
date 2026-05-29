@@ -1,0 +1,157 @@
+# DevSecOps Pipeline — автоматические проверки безопасности при каждом push.
+#
+# Реализует стратегию Defense in Depth (эшелонированная оборона):
+# на каждом этапе SDLC встроена своя проверка. Принцип Shift Left —
+# уязвимости ищутся как можно раньше, до попадания в продакшен.
+#
+# Все джобы работают на инфраструктуре GitHub (ubuntu-latest),
+# локально ничего устанавливать не нужно.
+
+name: DevSecOps Security Pipeline
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:        # позволяет запускать вручную из вкладки Actions
+
+# Разрешения нужны, чтобы выгружать результаты во вкладку Security (SARIF).
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+
+  # ----------------------------------------------------------------
+  # Этап 1: SCA — поиск известных уязвимостей (CVE) в зависимостях
+  # ----------------------------------------------------------------
+  sca-dependencies:
+    name: "SCA — зависимости (Trivy)"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Trivy filesystem scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          format: sarif
+          output: trivy-fs.sarif
+          severity: CRITICAL,HIGH
+
+      - name: Upload results to Security tab
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: trivy-fs.sarif
+          category: trivy-sca
+
+  # ----------------------------------------------------------------
+  # Этап 2: Secrets — поиск забытых паролей и ключей в коде/истории
+  # ----------------------------------------------------------------
+  secrets-scan:
+    name: "Secrets — поиск утечек (Gitleaks)"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0       # вся история коммитов — Gitleaks проверит и её
+
+      - name: Gitleaks scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # ----------------------------------------------------------------
+  # Этап 3: SAST — статический анализ исходного кода (Python)
+  # ----------------------------------------------------------------
+  sast-code:
+    name: "SAST — анализ кода (Bandit)"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Bandit
+        run: pip install bandit[sarif]
+
+      - name: Run Bandit
+        run: bandit -r app/ -f sarif -o bandit.sarif || true
+
+      - name: Upload results to Security tab
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: bandit.sarif
+          category: bandit-sast
+
+  # ----------------------------------------------------------------
+  # Этап 4: IaC — проверка Dockerfile и k8s-манифестов
+  # ----------------------------------------------------------------
+  iac-scan:
+    name: "IaC — конфигурации (Checkov)"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run Checkov
+        uses: bridgecrewio/checkov-action@master
+        with:
+          directory: .
+          output_format: sarif
+          output_file_path: checkov.sarif
+          soft_fail: true       # не валим сборку, только сообщаем (учебный режим)
+
+      - name: Upload results to Security tab
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: checkov.sarif
+          category: checkov-iac
+
+  # ----------------------------------------------------------------
+  # Этап 5: Сборка Docker-образа и его сканирование
+  # ----------------------------------------------------------------
+  container-scan:
+    name: "Container — образ (Trivy image)"
+    runs-on: ubuntu-latest
+    needs: [ sca-dependencies ]   # запускается после SCA
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t notes-app:ci .
+
+      - name: Trivy image scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: image
+          image-ref: notes-app:ci
+          format: table
+          severity: CRITICAL,HIGH
+
+  # ----------------------------------------------------------------
+  # Итоговый шаг — сводка пайплайна
+  # ----------------------------------------------------------------
+  summary:
+    name: "Сводка пайплайна"
+    runs-on: ubuntu-latest
+    needs: [ sca-dependencies, secrets-scan, sast-code, iac-scan, container-scan ]
+    if: always()
+    steps:
+      - name: Print summary
+        run: |
+          echo "## DevSecOps пайплайн завершён" >> $GITHUB_STEP_SUMMARY
+          echo "Результаты SAST/SCA/IaC смотри во вкладке **Security → Code scanning**." >> $GITHUB_STEP_SUMMARY
+          echo "Результат сканирования образа — в логах джоба container-scan." >> $GITHUB_STEP_SUMMARY
